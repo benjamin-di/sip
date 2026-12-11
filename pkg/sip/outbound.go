@@ -65,6 +65,7 @@ type sipOutboundConfig struct {
 	enabledFeatures []livekit.SIPFeature
 	featureFlags    map[string]string
 	mediaConfig     *sipMediaConfig
+	requireSecure   bool
 }
 
 type outboundCall struct {
@@ -92,6 +93,7 @@ type outboundCall struct {
 	lkRoom     RoomInterface
 	lkRoomIn   msdk.PCM16Writer // output to room; OPUS at 48k
 	sipConf    sipOutboundConfig
+	ctl        callController
 }
 
 // TODO(alexfish): Move this into manager.go
@@ -122,6 +124,9 @@ func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config
 		projectID: projectID,
 	}
 	call.stats.Update()
+	call.ctl.setProjectID(projectID)
+	// The media port is set before the call is in the map and never replaced.
+	call.ctl.media = func() MediaPort { return call.media }
 	call.cc = cm.newOutbound(log, id, sipConf.uri, sipConf.to, sipConf.from, contact, call.setAttrsToHeaders)
 	log = log.WithValues("jitterBuf", call.jitterBuf, "sipCallID", call.cc.callID)
 	call.setLog(log)
@@ -267,12 +272,6 @@ func (c *outboundCall) Dial(ctx context.Context) error {
 		if info.EndedAtNs != 0 {
 			return // closed since connectSIP; don't report a start after the end
 		}
-		lkroom := c.lkRoom.Room()
-		if lkroom == nil {
-			c.log().Errorw("failed to update SIP info", fmt.Errorf("unexpected state: lkroom is not set"))
-			return
-		}
-		info.RoomId = lkroom.SID()
 		info.StartedAtNs = time.Now().UnixNano()
 		info.CallStatus = livekit.SIPCallStatus_SCS_ACTIVE
 	})
@@ -399,6 +398,8 @@ func (c *outboundCall) close(ctx context.Context, end EndCall) bool {
 	done := false
 	c.stopped.Once(func() {
 		done = true
+		// First, so no UpdateCall changes a call that is ending.
+		c.ctl.close()
 		c.stats.Closed.Store(true)
 		log := c.log().WithValues("status", end.Status, "result", string(end.Term.Result), "reason", end.Term.Reason)
 		defer func() {
@@ -507,6 +508,7 @@ func (c *outboundCall) connectSIP(ctx context.Context) error {
 		return res.returnErr
 	}
 	c.connectMedia()
+	c.ctl.setAnswered()
 	c.started.Break()
 	c.lkRoom.Subscribe()
 	c.log().Infow("Outbound SIP call established")
@@ -528,6 +530,7 @@ func (c *outboundCall) connectToRoom(ctx context.Context, lkNew RoomConfig, getR
 
 	attrs[livekit.AttrSIPCallStatus] = CallDialing.Attribute()
 	lkNew.Participant.Attributes = attrs
+	lkNew.OnRoomAudio = c.state.roomAudioSent
 	r := getRoom(c.log(), &c.stats.Room)
 	if err := r.Connect(ctx, c.cm.conf, c.cm.withPreferredRegion(lkNew)); err != nil {
 		_ = r.Close()
@@ -542,6 +545,15 @@ func (c *outboundCall) connectToRoom(ctx context.Context, lkNew RoomConfig, getR
 	}
 	c.lkRoom = r
 	c.lkRoomIn = local
+	// Set RoomId before the INVITE, so that all call events have it: the first
+	// audio events after the 200 OK, and the events of a call that is not answered.
+	c.state.Update(func(info *livekit.SIPCallInfo) {
+		if room := r.Room(); room != nil {
+			info.RoomId = room.SID()
+		} else {
+			c.log().Warnw("could not set RoomId: room is nil", nil)
+		}
+	})
 	if err := registerSignalingRPC(c.lkRoom, c.cc); err != nil {
 		return err
 	}
@@ -619,9 +631,14 @@ func (c *outboundCall) connectMedia() {
 		c.log().Warnw("room has unexpected outbound DTMF writer", nil)
 	}
 
+	// Wrap the room writer before the processor wraps it, so the detector
+	// sees the processed audio: what the room gets.
+	c.lkRoomIn = newAudioDetector(c.lkRoomIn, "RemoteAudioDetector", new(atomic.Bool), nil, c.state.remoteAudioReceived)
 	if processor := c.cm.handler.GetMediaProcessor(c.sipConf.enabledFeatures, c.sipConf.featureFlags, string(c.cc.ID()), MediaProcessorOpts{InputSampleRate: RoomSampleRate}); processor != nil {
 		c.lkRoomIn = processor(c.lkRoomIn)
 	}
+	// Outermost, so the gain applies before any processing.
+	c.lkRoomIn = c.ctl.wrapInboundAudio(c.lkRoomIn)
 
 	if old := c.media.WriteInboundAudioTo(c.lkRoomIn); old != nil {
 		old.Close()
@@ -638,7 +655,7 @@ func (c *outboundCall) connectMedia() {
 			rate = d.Info.RTPClockRate
 		}
 	}
-	if old := c.media.WriteInboundDTMFTo(c.lkRoom.GetInboundDTMFWriter(rate)); old != nil {
+	if old := c.media.WriteInboundDTMFTo(c.lkRoom.GetInboundDTMFWriter(rate, c.ctl.inboundDTMFOptions)); old != nil {
 		old.Close()
 		c.log().Warnw("media port has unexpected inbound DTMF writer", nil)
 	}
@@ -1542,7 +1559,9 @@ func (c *sipOutbound) transferCall(ctx context.Context, transferTo string, heade
 	c.referCseq = cseq.SeqNo
 	c.mu.Unlock()
 
-	_, err := sendRefer(ctx, c, req, c.closing.Watch())
+	sentAt := time.Now()
+	res, err := sendRefer(ctx, c, req, c.closing.Watch())
+	c.emitEvent(referSentEvent(req, sentAt, res, err))
 	if err != nil {
 		return err
 	}
@@ -1551,6 +1570,7 @@ func (c *sipOutbound) transferCall(ctx context.Context, transferTo string, heade
 }
 
 func (c *sipOutbound) handleNotify(req *sip.Request, tx sip.ServerTransaction) error {
+	receivedAt := time.Now()
 	info, err := handleNotify(req)
 	if err != nil {
 		c.log.Infow("error parsing NOTIFY request", "error", err)
@@ -1573,6 +1593,10 @@ func (c *sipOutbound) handleNotify(req *sip.Request, tx sip.ServerTransaction) e
 		c.mu.RLock()
 		referCseq := c.referCseq
 		c.mu.RUnlock()
+		// Emit before the handoff: the handoff can end the transfer.
+		if isNotifyForRefer(info, referCseq) {
+			c.emitEvent(referNotifyEvent(req, receivedAt, info))
+		}
 		handleReferNotify(info, referCseq, c.referDone)
 		return nil
 	}

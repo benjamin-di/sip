@@ -104,6 +104,16 @@ const (
 	// is acknowledged and hung up at once (no EventAckSent or EventByeSent), and
 	// the call never joins the room. It can come before or after EventCallEnded.
 	EventLateAnswerReceived SignalingEventType = "sip.late_answer.received"
+	// EventRemoteAudioReceived: the first audio frame from the remote side (the
+	// caller on an inbound call, the callee on an outbound call) that is above
+	// the silence threshold (see voiceThresholdDBFS) reached the room. Once per
+	// call. The remote audio reaches the room only after the 200 OK, so early
+	// media (ringback, announcements) does not count. On an inbound call with a
+	// PIN, the audio reaches the room only after the PIN.
+	// Time is when the frame was written to the room, after decoding and the
+	// media processor (e.g. noise cancellation), if any. Background noise or
+	// in-band DTMF above the threshold also counts.
+	EventRemoteAudioReceived SignalingEventType = "sip.remote_audio.received"
 )
 
 // Both directions.
@@ -121,7 +131,52 @@ const (
 	// EventCallEnded: the call is over, for any reason, including rejections
 	// before a call was set up.
 	EventCallEnded SignalingEventType = "sip.call.ended"
+	// EventRoomAudioSent: the first audio frame of a room track that is above
+	// the silence threshold (see voiceThresholdDBFS) went to the SIP side. Once
+	// per participant and track name: an agent's voice and its background audio
+	// are separate events, and TrackName tells them apart. Tracks with the same
+	// name share the event: a track that is published again, or a second track
+	// with that name, does not report again. Only frames sent while the room
+	// output to the SIP side is connected count, so it is never before the
+	// 200 OK. Tones played by sip (PIN prompts, dial tones) do not count.
+	// Time is when the frame entered the room mixer; the mixer adds about one
+	// frame (20 ms) before it is sent.
+	EventRoomAudioSent SignalingEventType = "sip.room_audio.sent"
 )
+
+// Transfers, both directions. Each event has the TransferID of the transfer.
+const (
+	// EventTransferRequested: a transfer of the call started. A repeated
+	// request for a transfer that is in progress does not start a new one, so
+	// it gets no event.
+	EventTransferRequested SignalingEventType = "sip.transfer.requested"
+	// EventReferSent: we tried to send the REFER for the transfer. Time is the
+	// time of the try; the event is emitted when its transaction ends. Result
+	// is the outcome (see referOutcome): "error" can mean that the REFER was
+	// never sent. StatusCode is the final response (0 if none) and Duration the
+	// time to it.
+	EventReferSent SignalingEventType = "sip.refer.sent"
+	// EventReferNotifyReceived: a NOTIFY for the REFER arrived. CSeq is the
+	// CSeq of the NOTIFY, not of the REFER. StatusCode is the status in its
+	// sipfrag body, 0 if it has no body. Result is the Subscription-State
+	// ("active", "pending", "terminated"), empty if the NOTIFY has none, and
+	// Reason its reason, if any.
+	EventReferNotifyReceived SignalingEventType = "sip.refer.notify.received"
+	// EventTransferEnded: the transfer is over. Result is "success" or
+	// "failed", Reason says why (see transferReasonName), StatusCode is the
+	// SIP status of a rejection (0 otherwise) and Duration the time from
+	// EventTransferRequested.
+	EventTransferEnded SignalingEventType = "sip.transfer.ended"
+)
+
+// isTransferEvent reports whether events of type typ belong to a transfer.
+func isTransferEvent(typ SignalingEventType) bool {
+	switch typ {
+	case EventTransferRequested, EventReferSent, EventReferNotifyReceived, EventTransferEnded:
+		return true
+	}
+	return false
+}
 
 // SignalingEvent is one step in a call's signaling lifecycle.
 //
@@ -143,9 +198,22 @@ type SignalingEvent struct {
 	// EventCallDispatched, which reports its own lookup's rule (empty if none
 	// matched).
 	DispatchRuleID string
-	// ParticipantID is the SID of the SIP participant in the room. It is set on
-	// EventRoomJoined, so the call joins the room's participant events.
+	// ParticipantID is the SID of the participant the event is about, so the
+	// call joins the room's participant events: the SIP participant on
+	// EventRoomJoined, the track's participant on EventRoomAudioSent.
 	ParticipantID string
+	// ParticipantKind is the kind of that participant, for example "AGENT" or
+	// "STANDARD". Set on EventRoomAudioSent.
+	ParticipantKind string
+	// TrackID and TrackName identify the track the event is about. Set on
+	// EventRoomAudioSent.
+	TrackID   string
+	TrackName string
+	// TransferID identifies the transfer on the transfer events. The REFER and
+	// NOTIFY code does not know it, so CallState adds the ID of the transfer
+	// that started most recently. The ID stays after that transfer ends, so a
+	// NOTIFY that arrives late still gets it.
+	TransferID string
 
 	// SIP message details, set when the event corresponds to a SIP message.
 	SIPMethod string
@@ -166,7 +234,7 @@ type SignalingEvent struct {
 	// set it document their own values.
 	Result string
 	// Duration is how long the step took, for events that time one (lookups,
-	// the BYE transaction).
+	// the BYE and REFER transactions, the transfer).
 	Duration time.Duration
 	// WithPIN marks the second EventCallDispatched of a PIN call.
 	WithPIN bool
@@ -234,6 +302,96 @@ func byeOutcome(res *sip.Response, err error) string {
 	}
 }
 
+// referOutcome classifies the result of sendRefer for EventReferSent:
+// "accepted" (200 or 202), "rejected" (another final response), "timeout" (no
+// final response) or "error" (the REFER could not be sent, or the service is
+// stopping).
+func referOutcome(res *sip.Response, err error) string {
+	switch {
+	case err == nil && res != nil:
+		return "accepted"
+	case res != nil:
+		return "rejected"
+	case errors.As(err, &transactionTimeoutError{}) || errors.Is(err, ErrSIPRequestTimeout):
+		return "timeout"
+	default:
+		return "error"
+	}
+}
+
+// referSentEvent builds EventReferSent for a REFER sent at t with sendRefer's
+// result.
+func referSentEvent(req *sip.Request, t time.Time, res *sip.Response, err error) SignalingEvent {
+	ev := SignalingEvent{
+		Type:      EventReferSent,
+		Time:      t,
+		SIPMethod: string(sip.REFER),
+		CSeq:      requestCSeq(req),
+		Result:    referOutcome(res, err),
+		Duration:  time.Since(t),
+	}
+	if res != nil {
+		ev.StatusCode = int(res.StatusCode)
+	}
+	return ev
+}
+
+// referNotifyEvent builds EventReferNotifyReceived for the NOTIFY req, which
+// arrived at t and parsed to info.
+func referNotifyEvent(req *sip.Request, t time.Time, info notifyInfo) SignalingEvent {
+	return SignalingEvent{
+		Type:       EventReferNotifyReceived,
+		Time:       t,
+		SIPMethod:  string(sip.NOTIFY),
+		StatusCode: info.Status,
+		// Not info.CSeq: that is the CSeq of the REFER, from the id parameter
+		// of the Event header ("Event: refer;id=2").
+		CSeq:   requestCSeq(req),
+		Result: info.Sub.State,
+		Reason: info.Sub.Reason,
+	}
+}
+
+// transferReasonName names a transfer reason for EventTransferEnded.
+func transferReasonName(r livekit.SIPTransferReason) string {
+	switch r {
+	case livekit.SIPTransferReason_STR_COMPLETED:
+		return "completed"
+	case livekit.SIPTransferReason_STR_CALL_ENDED:
+		return "call-ended"
+	case livekit.SIPTransferReason_STR_REJECTED:
+		return "rejected"
+	case livekit.SIPTransferReason_STR_RINGING_TIMEOUT:
+		return "ringing-timeout"
+	case livekit.SIPTransferReason_STR_SUBSCRIPTION_TERMINATED:
+		return "subscription-terminated"
+	case livekit.SIPTransferReason_STR_CANCELED:
+		return "canceled"
+	default:
+		return "unspecified"
+	}
+}
+
+// transferEndedEvent builds EventTransferEnded for a transfer that started at
+// start and ended at t with err (nil on success).
+func transferEndedEvent(t, start time.Time, err error) SignalingEvent {
+	reason, sipStatus := transferReason(err)
+	ev := SignalingEvent{
+		Type:     EventTransferEnded,
+		Time:     t,
+		Result:   "success",
+		Reason:   transferReasonName(reason),
+		Duration: t.Sub(start),
+	}
+	if err != nil {
+		ev.Result = "failed"
+	}
+	if sipStatus != nil {
+		ev.StatusCode = int(sipStatus.Code)
+	}
+	return ev
+}
+
 // reasonCause renders a Reason header as "<protocol>;cause=<code>" for
 // events. Its free text is left out: the remote side controls it.
 func reasonCause(r ReasonHeader) string {
@@ -268,6 +426,23 @@ func requestCSeq(req *sip.Request) uint32 {
 // inviteResponseEvent builds an event for a response sent to the INVITE.
 func inviteResponseEvent(typ SignalingEventType, t time.Time, statusCode int, cseq uint32) SignalingEvent {
 	return SignalingEvent{Type: typ, Time: t, SIPMethod: "INVITE", StatusCode: statusCode, CSeq: cseq}
+}
+
+// roomAudioSent emits EventRoomAudioSent. It is the room's OnRoomAudio.
+func (s *CallState) roomAudioSent(t time.Time, tr RoomAudioTrack) {
+	s.EmitSignalingEvent(SignalingEvent{
+		Type:            EventRoomAudioSent,
+		Time:            t,
+		ParticipantID:   tr.ParticipantID,
+		ParticipantKind: tr.ParticipantKind,
+		TrackID:         tr.TrackID,
+		TrackName:       tr.TrackName,
+	})
+}
+
+// remoteAudioReceived emits EventRemoteAudioReceived.
+func (s *CallState) remoteAudioReceived(t time.Time) {
+	s.EmitSignalingEvent(SignalingEvent{Type: EventRemoteAudioReceived, Time: t})
 }
 
 // callEndedEvent builds EventCallEnded from the call's termination and the

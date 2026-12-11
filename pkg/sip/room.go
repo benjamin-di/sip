@@ -219,8 +219,9 @@ type RoomInterface interface {
 	// audio to the room.
 	GetInboundAudioWriter() (msdk.PCM16Writer, error)
 	// GetInboundDTMFWriter returns a writer that, when written to, writes DTMF
-	// to the room.
-	GetInboundDTMFWriter(rate int) msdk.WriteCloser[string]
+	// to the room. If opts is set, each digit is published with the options it
+	// returns when the digit is written.
+	GetInboundDTMFWriter(rate int, opts func() []lksdk.DataPublishOption) msdk.WriteCloser[string]
 }
 
 type GetRoomFunc func(log logger.Logger, st *RoomStats) RoomInterface
@@ -279,7 +280,10 @@ type RoomConfig struct {
 	RoomConfig       *livekit.RoomConfiguration
 	JitterBuf        bool
 	LogSignalChanges bool
-	PreferredRegion  *livekit.RegionInfo
+	// OnRoomAudio, if set, is called once per room track, for its first audio
+	// frame that goes to the SIP side.
+	OnRoomAudio     RoomAudioFunc
+	PreferredRegion *livekit.RegionInfo
 }
 
 func NewRoom(log logger.Logger, st *RoomStats, options ...mixer.MixerOptions) *Room {
@@ -293,7 +297,7 @@ func NewRoom(log logger.Logger, st *RoomStats, options ...mixer.MixerOptions) *R
 		outboundAudio: msdk.NewWriteCloserSwitch[msdk.PCM16Sample](RoomSampleRate),
 		outboundDTMF:  msdk.NewWriteCloserSwitch[string](0),
 	}
-	r.inboundDTMF = inboundDTMFWriter{r: r}
+	r.inboundDTMF = inboundDTMFWriter{send: r.SendData}
 
 	var err error
 	options = append([]mixer.MixerOptions{mixer.WithStats(&st.Mixer), mixer.WithOutputChannel()}, options...)
@@ -479,6 +483,12 @@ func (r *Room) setParticipantFromRoom() {
 // newRoomCallback builds the LiveKit room callback for this SIP participant.
 // Separate from Connect so tests can build it without joining a room.
 func (r *Room) newRoomCallback(conf *config.Config, rconf RoomConfig) *lksdk.RoomCallback {
+	// One flag per participant and track name, so a track that is published
+	// again (for example after a reconnect) does not report again.
+	var roomAudio *audioFlags
+	if rconf.OnRoomAudio != nil {
+		roomAudio = &audioFlags{}
+	}
 	return &lksdk.RoomCallback{
 		OnParticipantConnected: func(rp *lksdk.RemoteParticipant) {
 			log := r.roomLog.WithValues("participant", rp.Identity(), "participantID", rp.SID())
@@ -527,6 +537,22 @@ func (r *Room) newRoomCallback(conf *config.Config, rconf RoomConfig) *lksdk.Roo
 							log.Errorw("cannot create signal logger", err)
 							return
 						}
+					}
+					// The detector sits before the mixer, so sip's own prompts do not
+					// count, and each track reports on its own. sip does not decide
+					// which track is the agent's voice: TrackName tells the consumer.
+					if roomAudio != nil {
+						tr := RoomAudioTrack{
+							ParticipantID:   rp.SID(),
+							ParticipantKind: livekit.ParticipantInfo_Kind(rp.Kind()).String(),
+							TrackID:         pub.SID(),
+							TrackName:       pub.Name(),
+						}
+						out = newAudioDetector(out, "RoomAudioDetector("+tr.TrackID+")", roomAudio.get(rp.Identity()+"/"+tr.TrackName),
+							// Before the room output is connected (inbound: before the 200 OK),
+							// the mixer drops the audio, so the caller hears nothing of it.
+							func() bool { return r.outboundAudio.Get() != nil },
+							func(t time.Time) { rconf.OnRoomAudio(t, tr) })
 					}
 
 					codec := track.Codec()
@@ -865,16 +891,23 @@ func (r *Room) GetInboundAudioWriter() (msdk.PCM16Writer, error) {
 	return r.NewParticipantTrack(RoomSampleRate)
 }
 
-func (r *Room) GetInboundDTMFWriter(rate int) msdk.WriteCloser[string] {
+func (r *Room) GetInboundDTMFWriter(rate int, opts func() []lksdk.DataPublishOption) msdk.WriteCloser[string] {
 	// The room doesn't have a DTMF rate, it just sends individual events.
 	// So adopt any rate that the caller uses.
 	r.inboundDTMF.rate.Store(uint32(rate))
+	if opts != nil {
+		r.inboundDTMF.opts.Store(&opts)
+	} else {
+		r.inboundDTMF.opts.Store(nil)
+	}
 	return &r.inboundDTMF
 }
 
 type inboundDTMFWriter struct {
-	r    *Room
+	// send publishes a digit to the room: Room.SendData, or a test's fake.
+	send func(data lksdk.DataPacket, opts ...lksdk.DataPublishOption) error
 	rate atomic.Uint32
+	opts atomic.Pointer[func() []lksdk.DataPublishOption]
 }
 
 func (w *inboundDTMFWriter) String() string {
@@ -897,10 +930,20 @@ func (w *inboundDTMFWriter) WriteSample(sample string) error {
 	if len(tones) == 0 {
 		return fmt.Errorf("invalid DTMF sample %v", sample)
 	}
-	return w.r.SendData(&livekit.SipDTMF{
+	return w.send(&livekit.SipDTMF{
 		Code:  uint32(code),
 		Digit: sample,
-	}, lksdk.WithDataPublishReliable(true))
+	}, w.publishOptions()...)
+}
+
+// publishOptions returns the options for a digit that arrives now: reliable,
+// then the call's own.
+func (w *inboundDTMFWriter) publishOptions() []lksdk.DataPublishOption {
+	opts := []lksdk.DataPublishOption{lksdk.WithDataPublishReliable(true)}
+	if fn := w.opts.Load(); fn != nil {
+		opts = append(opts, (*fn)()...)
+	}
+	return opts
 }
 
 // roomOverrideLogger converts errors to warnings and ignore debug

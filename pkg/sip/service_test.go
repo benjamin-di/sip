@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,12 +18,14 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/status"
 
+	esip "github.com/emiago/sipgo/sip"
 	msdk "github.com/livekit/media-sdk"
 
 	"github.com/livekit/mediatransportutil/pkg/rtcconfig"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/rpc"
+	lksip "github.com/livekit/protocol/sip"
 	"github.com/livekit/psrpc"
 	"github.com/livekit/sipgo"
 	"github.com/livekit/sipgo/sip"
@@ -105,8 +108,14 @@ type TestHandler struct {
 	DispatchCallFunc       func(ctx context.Context, info *CallInfo) CallDispatch
 	OnInboundInfoFunc      func(log logger.Logger, call *rpc.SIPCall, headers Headers)
 	OnSessionEndFunc       func(ctx context.Context, callIdentifier *CallIdentifier, state *CallState, reason string)
+	RequireSecureFunc      func(featureFlags map[string]string) bool
+	IsSecureFunc           func(msg sip.Message) bool
 	// FeatureFlags are returned by the default DispatchCall.
 	FeatureFlags map[string]string
+	// MediaProcessor is returned by GetMediaProcessor.
+	MediaProcessor msdk.PCM16Processor
+	// ProjectID is returned by the default DispatchCall.
+	ProjectID string
 }
 
 func (h TestHandler) GetAuthCredentials(ctx context.Context, call *rpc.SIPCall) (AuthInfo, error) {
@@ -122,7 +131,8 @@ func (h TestHandler) DispatchCall(ctx context.Context, info *CallInfo) CallDispa
 	}
 	identity := fmt.Sprintf("test-participant-%s", info.Call.SipCallId)
 	return CallDispatch{
-		Result: DispatchAccept,
+		Result:    DispatchAccept,
+		ProjectID: h.ProjectID,
 		Room: RoomConfig{
 			RoomName: "test-room",
 			Participant: ParticipantConfig{
@@ -136,7 +146,7 @@ func (h TestHandler) DispatchCall(ctx context.Context, info *CallInfo) CallDispa
 }
 
 func (h TestHandler) GetMediaProcessor(_ []livekit.SIPFeature, _ map[string]string, _ string, _ MediaProcessorOpts) msdk.PCM16Processor {
-	return nil
+	return h.MediaProcessor
 }
 
 func (h TestHandler) RegisterTransferSIPParticipantTopic(sipCallId string) error {
@@ -152,6 +162,20 @@ func (h TestHandler) OnInboundInfo(log logger.Logger, call *rpc.SIPCall, headers
 	if h.OnInboundInfoFunc != nil {
 		h.OnInboundInfoFunc(log, call, headers)
 	}
+}
+
+func (h TestHandler) IsSecure(msg sip.Message) bool {
+	if h.IsSecureFunc != nil {
+		return h.IsSecureFunc(msg)
+	}
+	return strings.EqualFold(msg.Transport(), string(TransportTLS))
+}
+
+func (h TestHandler) RequireSecure(featureFlags map[string]string) bool {
+	if h.RequireSecureFunc != nil {
+		return h.RequireSecureFunc(featureFlags)
+	}
+	return false
 }
 
 func (h TestHandler) OnSessionEnd(ctx context.Context, callIdentifier *CallIdentifier, state *CallState, reason string) {
@@ -1746,4 +1770,135 @@ func TestCallForwardingInfo(t *testing.T) {
 		code, _ := psrpc.GetErrorCode(err)
 		require.Equal(t, psrpc.NotFound, code)
 	})
+}
+
+func TestService_InboundTelURI(t *testing.T) {
+	cases := []struct {
+		name     string
+		reqURI   string
+		fromURI  string
+		toURI    string
+		wantReq  string
+		wantFrom string
+		wantTo   string
+	}{
+		{
+			name:     "tel To with sip Request-URI",
+			reqURI:   "sip:+15105550100@sip.example.net;user=phone",
+			fromURI:  "sip:+15105550111@edge.carrier.example:5069;user=phone",
+			toURI:    "tel:+15105550100",
+			wantReq:  "+15105550100",
+			wantFrom: "+15105550111",
+			wantTo:   "+15105550100",
+		},
+		{
+			name:     "tel Request-URI From and To",
+			reqURI:   "tel:+15105550100",
+			fromURI:  "tel:+15105550111",
+			toURI:    "tel:+15105550100",
+			wantReq:  "+15105550100",
+			wantFrom: "+15105550111",
+			wantTo:   "+15105550100",
+		},
+	}
+
+	trunk := &livekit.SIPInboundTrunkInfo{
+		SipTrunkId:     "ST_test",
+		Numbers:        []string{"+15105550100"},
+		AllowedNumbers: []string{"+15105550111"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotCall atomic.Pointer[rpc.SIPCall]
+
+			h := &TestHandler{
+				GetAuthCredentialsFunc: func(ctx context.Context, call *rpc.SIPCall) (AuthInfo, error) {
+					gotCall.Store(call)
+					return AuthInfo{Result: AuthNotFound}, nil
+				},
+			}
+
+			sipPort := rand.Intn(testPortSIPMax-testPortSIPMin) + testPortSIPMin
+			localIP, err := config.GetLocalIP()
+			require.NoError(t, err)
+			sipServerAddress := fmt.Sprintf("%s:%d", localIP, sipPort)
+
+			mon, err := stats.NewMonitor(&config.Config{MaxCpuUtilization: 0.9})
+			require.NoError(t, err)
+
+			log := logger.NewTestLogger(t)
+			conf := &config.Config{
+				SIPPort:       sipPort,
+				SIPPortListen: sipPort,
+				RTPPort:       rtcconfig.PortRange{Start: testPortRTPMin, End: testPortRTPMax},
+			}
+			manager, err := NewCallManager("", conf, log, mon, newTestNonces(t), func(projectID string, _ *rpc.SIPCallObservability, _ *livekit.SIPCallInfo) StateHandler {
+				return NewRPCStateHandler(nil)
+			})
+			require.NoError(t, err)
+			s, err := NewService(conf, mon, log, manager)
+			require.NoError(t, err)
+			t.Cleanup(s.Stop)
+
+			s.SetHandler(h)
+			require.NoError(t, s.Start())
+
+			ua, err := sipgo.NewUA(
+				sipgo.WithUserAgent("tel-test"),
+				sipgo.WithUserAgentLogger(slog.New(logger.ToSlogHandler(s.log))),
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = ua.Close() })
+
+			client, err := sipgo.NewClient(ua)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = client.Close() })
+
+			offer, err := sdp.NewOfferWith(defaultCodecs, localIP, 0xB0B, sdp.EncryptionNone)
+			require.NoError(t, err)
+			offerData, err := offer.SDP.Marshal()
+			require.NoError(t, err)
+
+			var reqURI, fromURI, toURI sip.Uri
+			require.NoError(t, esip.ParseUri(tc.reqURI, &reqURI))
+			require.NoError(t, esip.ParseUri(tc.fromURI, &fromURI))
+			require.NoError(t, esip.ParseUri(tc.toURI, &toURI))
+
+			req := sip.NewRequest(sip.INVITE, reqURI)
+			req.SetDestination(sipServerAddress)
+			req.SetBody(offerData)
+			req.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+			req.AppendHeader(&sip.FromHeader{
+				Address: fromURI,
+				Params:  sip.HeaderParams{{K: "tag", V: "tel-from-tag"}},
+			})
+			req.AppendHeader(&sip.ToHeader{
+				Address: toURI,
+			})
+
+			tx, err := client.TransactionRequest(req)
+			require.NoError(t, err)
+			t.Cleanup(tx.Terminate)
+
+			res := getFinalResponseOrFail(t, nil, tx)
+			require.Equal(t, sip.StatusCode(404), res.StatusCode)
+
+			call := gotCall.Load()
+			require.NotNil(t, call)
+			require.Equal(t, tc.wantReq, call.Address.User)
+			require.Equal(t, tc.wantFrom, call.From.User)
+			require.Equal(t, tc.wantTo, call.To.User)
+
+			matched, err := lksip.MatchTrunk([]*livekit.SIPInboundTrunkInfo{trunk}, call)
+			require.NoError(t, err)
+			require.NotNil(t, matched)
+			require.Equal(t, trunk.SipTrunkId, matched.SipTrunkId)
+
+			require.Equal(t, toURI.Scheme, res.To().Address.Scheme)
+			require.Equal(t, toURI.Raw(), res.To().Address.Raw())
+			require.Equal(t, fromURI.Scheme, res.From().Address.Scheme)
+			require.Equal(t, fromURI.Raw(), res.From().Address.Raw())
+		})
+	}
 }
