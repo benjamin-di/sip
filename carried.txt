@@ -1,4 +1,4 @@
-Baseline: LiveKit SIP v1.24.0 (37d249f101234a8b7faef4ecb07393976b4ed681).
+Baseline: LiveKit SIP v1.30.0 (7ab5167db70e2f3d3c6d41f8c8734073e03abb14).
 
 Released carries removed after canonical race regressions passed:
 - #938 / 69e8aee3500de3094c012c0b9e8fd1ce3fb47a56: outbound logger enrichment.
@@ -16,7 +16,7 @@ tests for ordered digits, end repeats and decoded G.711 frequency pairs. Preserv
 the release's manual RTP timestamp stream, input validation and audio-drop switch.
 Audio-only mode stays audible without telephone-event negotiation or an event
 clock; event-only mode must report missing negotiation. The canonical release's
-Media SDK 756e3cfaa8dd replaces the old 0de6c2e55d42 pin without a downgrade.
+Media SDK 6af80a081262 replaces the old 0de6c2e55d42 pin without a downgrade.
 Remove after a release exposes the modes and passes their receiver regressions.
 
 Retain configurable mixer input buffering (#608 / #727). The release's shared
@@ -24,6 +24,10 @@ call manager owns the room factory, so configuration is applied there while test
 and caller overrides remain supported. The default stays at five frames.
 Fake-clock starvation tests cover larger buffers retaining bursty audio.
 Remove when a release exposes the option and passes the starvation tests.
+
+Carry synthetic keypad/PIN log privacy regressions covering #1033 (remove when
+upstream adds equivalent test coverage; media key redaction #1035/#1043 is
+covered by upstream tests).
 
 Generic public CI and immutable image publishing support the remaining patches.
 The inherited Docker Hub publisher stays disabled. No application configuration,
