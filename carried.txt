@@ -29,6 +29,14 @@ Carry synthetic keypad/PIN log privacy regressions covering #1033 (remove when
 upstream adds equivalent test coverage; media key redaction #1035/#1043 is
 covered by upstream tests).
 
+Carry defensive log and error minimization for invalid SDP parse failures and
+outbound auth challenge responses: sanitize SDPError text, gRPC status, and
+call state error reporting without echoing raw SDP attributes or key material,
+omit raw SDP payloads from inbound media rejection warnings, and omit raw auth
+response bodies from outbound auth challenge logs. Remove when an official
+release sanitizes SDP parse failures across logs, call state, and RPC errors
+and omits raw auth response bodies from challenge logs.
+
 Generic public CI and immutable image publishing support the remaining patches.
 The inherited Docker Hub publisher stays disabled. No application configuration,
 prompts, credentials, carrier settings or call data are carried.

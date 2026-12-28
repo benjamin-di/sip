@@ -56,13 +56,69 @@ type SDPError struct {
 
 var _ inviteClassifier = SDPError{}
 
-func (e SDPError) Error() string { return e.Err.Error() }
-func (e SDPError) Unwrap() error { return e.Err }
+// sanitizeSDPErrorMessage replaces raw SDP parser error text with a bounded,
+// diagnostic message so malformed media attributes, addresses, or key material
+// do not leak into logs, call state, or RPC errors.
+func sanitizeSDPErrorMessage(err error) string {
+	if err == nil {
+		return "invalid SDP"
+	}
+	switch {
+	case errors.Is(err, sdp.ErrNoCommonMedia):
+		return sdp.ErrNoCommonMedia.Error()
+	case errors.Is(err, sdp.ErrNoCommonCrypto):
+		return sdp.ErrNoCommonCrypto.Error()
+	}
+	msg := err.Error()
+	switch msg {
+	case "no audio in sdp",
+		"no destination address in sdp",
+		"no audio codec selected",
+		"received INVITE without offer, late offer disabled",
+		"invalid SDP":
+		return msg
+	}
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lower, "srtp profile") ||
+		strings.Contains(lower, "crypto key") ||
+		strings.Contains(lower, "key buffer") ||
+		strings.Contains(lower, "lifetime") ||
+		strings.Contains(lower, "mki"):
+		return "invalid SDP crypto attribute"
+	case strings.Contains(lower, "destination address") ||
+		strings.Contains(lower, "audio address"):
+		return "invalid SDP media address"
+	case strings.Contains(lower, "invalid port value"):
+		return "invalid SDP media port"
+	case strings.Contains(lower, "invalid numeric value"):
+		return "invalid SDP numeric value"
+	case strings.Contains(lower, "invalid syntax") ||
+		strings.Contains(lower, "syntaxerror") ||
+		strings.Contains(lower, "invalid value"):
+		return "invalid SDP syntax"
+	default:
+		return "invalid SDP"
+	}
+}
+
+func (e SDPError) Error() string { return sanitizeSDPErrorMessage(e.Err) }
+
+func (e SDPError) Unwrap() error {
+	switch {
+	case errors.Is(e.Err, sdp.ErrNoCommonMedia):
+		return sdp.ErrNoCommonMedia
+	case errors.Is(e.Err, sdp.ErrNoCommonCrypto):
+		return sdp.ErrNoCommonCrypto
+	default:
+		return nil
+	}
+}
 
 // GRPCStatus lets psrpc.GetErrorCode (and any gRPC-aware caller) extract the
 // failed-precondition code without manual psrpc.NewError wrapping.
 func (e SDPError) GRPCStatus() *status.Status {
-	return status.New(codes.FailedPrecondition, e.Err.Error())
+	return status.New(codes.FailedPrecondition, e.Error())
 }
 
 func (e SDPError) ClassifyInvite() inviteFailure {
@@ -70,7 +126,7 @@ func (e SDPError) ClassifyInvite() inviteFailure {
 		EndCall: EndCall{
 			Status: callRejected,
 			Reason: livekit.DisconnectReason_USER_REJECTED,
-			Report: e.Err,
+			Report: e,
 		},
 		returnErr: e,
 	}
