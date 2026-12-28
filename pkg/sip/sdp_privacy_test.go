@@ -53,7 +53,7 @@ func (b *lockedLogBuffer) Logger() logger.Logger {
 		}
 		b.buf.WriteString(args)
 		b.buf.WriteByte('\n')
-	}, funcr.Options{}))
+	}, funcr.Options{Verbosity: 10}))
 }
 
 func (b *lockedLogBuffer) String() string {
@@ -261,7 +261,7 @@ func TestOutboundInvalidSDPReportingOmitsRawAttributes(t *testing.T) {
 		"t=0 0\r\n" +
 		"m=audio 4000 RTP/SAVP 0\r\n" +
 		"a=rtpmap:0 PCMU/8000\r\n" +
-		"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:" + synthBadKey + "\r\n" +
+		"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:\"" + synthBadKey + "\"\r\n" +
 		"a=x-synth:" + synthBadAttr + "\r\n"
 
 	var logs lockedLogBuffer
@@ -312,6 +312,7 @@ func TestOutboundInvalidSDPReportingOmitsRawAttributes(t *testing.T) {
 	require.NotContains(t, callErr, synthBadAttr)
 
 	logged := logs.String()
+	require.Contains(t, logged, "SDP answer")
 	require.NotContains(t, logged, synthBadKey)
 	require.NotContains(t, logged, synthBadAttr)
 }
@@ -329,7 +330,7 @@ func TestInboundInvalidSDPReportingOmitsRawAttributes(t *testing.T) {
 		"t=0 0\r\n" +
 		"m=audio 4000 RTP/SAVP 0\r\n" +
 		"a=rtpmap:0 PCMU/8000\r\n" +
-		"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:" + synthBadKey + "\r\n" +
+		"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:\"" + synthBadKey + "\"\r\n" +
 		"a=x-synth:" + synthBadAttr + "\r\n"
 
 	t.Run("initial invite", func(t *testing.T) {
@@ -399,6 +400,7 @@ func TestInboundInvalidSDPReportingOmitsRawAttributes(t *testing.T) {
 		require.NotContains(t, callErr, synthBadAttr)
 
 		logged := logs.String()
+		require.Contains(t, logged, "SDP offer")
 		require.Contains(t, logged, "Cannot start media")
 		require.Contains(t, logged, "invalid SDP crypto attribute")
 		require.NotContains(t, logged, synthBadKey)
